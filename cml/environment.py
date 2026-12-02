@@ -15,8 +15,9 @@ from .memory import delta_step, read
 
 def _exercise(device, dtype):
     rng = torch.Generator().manual_seed(7)
-    keys = F.normalize(torch.randn(12, 2, 5, generator=rng, dtype=dtype), dim=-1).to(device)
-    values = torch.randn(12, 2, 3, generator=rng, dtype=dtype).to(device)
+    keys = F.normalize(torch.randn(12, 2, 5, generator=rng, dtype=torch.float64), dim=-1)
+    keys = keys.to(device=device, dtype=dtype)
+    values = torch.randn(12, 2, 3, generator=rng, dtype=torch.float64).to(device=device, dtype=dtype)
     layer = torch.nn.Linear(5, 1, device=device, dtype=dtype)
     with torch.no_grad():
         layer.weight.fill_(.25)
