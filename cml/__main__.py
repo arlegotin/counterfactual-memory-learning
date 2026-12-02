@@ -11,7 +11,7 @@ from .study import run_headroom
 def main():
     parser = argparse.ArgumentParser(prog="cml")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("probe","pilot","headroom","report"):
+    for name in ("probe","pilot","headroom","direct","report"):
         command = commands.add_parser(name)
         command.add_argument("--out",type=Path,required=True)
         if name in {"pilot","headroom"}:
@@ -28,6 +28,11 @@ def main():
         print(json.dumps(probe(args.out),indent=2))
     elif args.command=="report":
         print(render_report(args.input,args.out))
+    elif args.command=="direct":
+        from .direct import run_direct
+
+        run = run_direct(args.out)
+        print(f"Completed {run['replicates']} paired runs in {run['elapsed_seconds']:.1f} seconds")
     elif args.command=="headroom":
         run=run_headroom(load_config(args.config),args.out,args.cap_seconds)
         print("\n".join(run["summary"]))

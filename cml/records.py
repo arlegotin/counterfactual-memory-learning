@@ -208,6 +208,19 @@ def render_report(input_dir, out_dir):
                 lines.append(f"- {mode} NLL {np.mean(values):.6f} nats/query at the final snapshot.")
         for attempt in data["failed_attempts"]:
             lines.append(f"- Recorded attempt {attempt['reason']}.")
+    elif data["type"] == "direct":
+        from .direct import summarize
+
+        with (input_dir / "episodes.jsonl").open() as handle:
+            summary = summarize(data, [json.loads(line) for line in handle])
+        rows = summary["rows"]
+        lines = ["# Direct learning comparison", "", "NLL in nats per query, lower is better.", "",
+                 "| Condition | Budget | Method | NLL | Accuracy | Mean write strength |",
+                 "|---|---|---|---:|---:|---:|"]
+        for row in rows:
+            lines.append("| {condition} | {budget} | {method} | {nll:.5f} | {accuracy:.4f} | "
+                         "{write_strength:.4f} |".format(**row))
+        lines += ["", f"Fund a larger learning study under the fixed rule: {summary['fund_larger_study']}."]
     else:
         from .study import regenerate_headroom
 

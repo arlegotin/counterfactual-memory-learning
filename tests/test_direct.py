@@ -1,7 +1,9 @@
 from itertools import product
+import json
 
 import numpy as np
 import torch
+import pytest
 
 from cml.audit import compile_episode
 from cml.config import load_config
@@ -48,3 +50,40 @@ def test_disarm_update_and_rollout_match_reference():
     assert any(not torch.equal(p, q) for p, q in zip(before, left.gate.parameters()))
     for p, q in zip(left.gate.parameters(), right.gate.parameters()):
         torch.testing.assert_close(p, q)
+
+
+def test_fit_budget_and_exact_write_count():
+    from cml.direct import budget_indices, permute_writes
+
+    budget, indices = budget_indices({"a": [0., 1., 2.], "b": [0., 2., 4.], "c": [0., 3., 5.]})
+    assert budget == 2. and indices == {"a": 2, "b": 1, "c": 0}
+    actions = np.array([1, 0, 0, 0, 1, 1], dtype=bool)
+    mixed = permute_writes(actions, [0, 2, 4], np.array([.3, .2, .1, .5, .7, .4]))
+    assert mixed.sum() == actions.sum() and not np.array_equal(mixed, actions)
+    np.testing.assert_array_equal(mixed[[1, 3, 5]], actions[[1, 3, 5]])
+
+
+def test_paired_study_and_rebuilt_report(tmp_path):
+    from cml.direct import METHODS, run_direct, summarize
+    from cml.records import render_report
+
+    cfg = load_config("configs/smoke.json")
+    out = tmp_path / "direct"
+    run = run_direct(out, cfg=cfg, replicates=2, episodes=2, draws=2)
+    rows = [json.loads(line) for line in (out / "episodes.jsonl").read_text().splitlines()]
+    summary = summarize(run, rows)
+    assert len(summary["rows"]) == 2 * (9 + len(METHODS))
+    assert all(len(r["paired_gains"]) == 2 for r in summary["rows"])
+    assert not summary["fund_larger_study"]
+    for r in run["fits"]:
+        assert r["train_family"] != r["eval_family"]
+        assert set(r["matched_updates"]) == set(METHODS)
+    for rep in range(2):
+        subset = [r for r in rows if r["replicate"] == rep]
+        assert len({r["family"] for r in subset}) == 1
+        assert {r["condition"] for r in subset} == {"iid", "long_delay"}
+    assert render_report(out, tmp_path / "report").exists()
+    with pytest.raises(ValueError, match="episode ledger"):
+        summarize(run, rows[1:])
+    with pytest.raises(ValueError, match="episode ledger"):
+        summarize(run, rows + rows[:1])
