@@ -1,5 +1,7 @@
 from dataclasses import asdict, replace
+import hashlib
 from itertools import product
+import json
 from pathlib import Path
 import math
 import platform
@@ -9,9 +11,9 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .audit import audit_episode, compile_episode
+from .audit import audit_episode, compile_episode, numpy_oracle
 from .baselines import Dictionary, dictionary_episode
-from .records import append_rows, source_digest, write_json
+from .records import _save_audits, append_rows, source_digest, write_json
 from .stream import demonstration, make_episode
 from .train import (collect_records, fit_batch, new_state, predict_rollout, reference_actions,
                     score_episode)
@@ -40,16 +42,20 @@ def _nll(row):
 
 def _evaluate(tapes, method, scorer, *, fold, mode, fit_seconds, state_bytes, ledger=None):
     rows = []
-    seconds = []
     for tape in tapes:
         if ledger:
             ledger.check()
         start = perf_counter()
         row = scorer(tape)
-        seconds.append(perf_counter()-start)
         rows.append(dict(row,episode_id=tape.episode.episode_id,family=tape.episode.family,
-                         query_count=row["query_count"],fold=fold,method=method,policy_mode=mode,
-                         elapsed_seconds=seconds[-1]))
+                         fold=fold,method=method,policy_mode=mode,
+                         elapsed_seconds=perf_counter()-start))
+    return summarize_episodes(rows, method=method, fold=fold, mode=mode,
+                              fit_seconds=fit_seconds, state_bytes=state_bytes),rows
+
+
+def summarize_episodes(rows, *, method, fold, mode, fit_seconds, state_bytes):
+    seconds = [row["elapsed_seconds"] for row in rows]
     return {"method":method,"fold":fold,"mode":mode,
             "nll":float(np.mean([_nll(row) for row in rows])),
             "accuracy":float(np.mean([r["correct_count"]/r["query_count"] for r in rows])),
@@ -57,7 +63,7 @@ def _evaluate(tapes, method, scorer, *, fold, mode, fit_seconds, state_bytes, le
                                         for r in rows])),
             "fit_seconds":fit_seconds,"median_rollout_seconds":float(np.median(seconds)),
             "rollout_p25":float(np.quantile(seconds,.25)),"rollout_p75":float(np.quantile(seconds,.75)),
-            "state_bytes":state_bytes},rows
+            "state_bytes":state_bytes}
 
 
 class Ledger:
@@ -70,8 +76,9 @@ class Ledger:
         if perf_counter()-self.start >= self.cap:
             raise BudgetExhausted("headroom wall-time cap reached")
 
-    def record(self,phase,params,nll,seconds):
-        row = dict(phase=phase,params=params,nll=nll,seconds=seconds)
+    def record(self,phase,params,nll,seconds,*,fitting_seconds=0.):
+        row = dict(phase=phase,params=params,nll=nll,seconds=seconds,
+                   fitting_seconds=fitting_seconds)
         append_rows(self.out/"tuning.jsonl",[row])
         self.rows.append(row)
 
@@ -107,7 +114,7 @@ def _calibrate(cfg,validation,ledger, *, probability, name):
                                             scaled[np.arange(len(labels)),labels])))
             nll = float(np.mean(losses))
             params = {"beta":beta,"lam":lam,"temperature":temperature}
-            ledger.record(name,params,nll,(perf_counter()-start) if temperature==1 else 0.)
+            ledger.record(name,params,nll,perf_counter()-start)
             start = perf_counter()
             if best is None or nll < best[0]:
                 best = (nll,replace(candidate,temperature=temperature))
@@ -152,12 +159,21 @@ def _controls(cfg):
     clean = compile_episode(demonstration(clean_cfg,"clean"),clean_cfg)
     row = predict_rollout(clean,clean_cfg,np.ones(len(clean.labels)))
     zero = predict_rollout(clean,clean_cfg,np.zeros(len(clean.labels)))
+    if row != predict_rollout(clean,clean_cfg,np.ones(len(clean.labels))):
+        raise AssertionError("identical-method A/A control failed")
+    actions = np.random.default_rng(42).integers(0,2,size=len(clean.labels))
+    exact = [numpy_oracle(clean.episode,clean_cfg,actions,t) for t in clean.writes]
+    trace = audit_episode(clean,actions,list(clean.writes),pi=1.,cfg=clean_cfg,
+                          engine="trace",target_kind="episode_Q",snapshot_id=0)
+    max_error = max(abs(a.effect-b) for a,b in zip(trace,exact))
     null = [np.mean([np.logaddexp.reduce([2*a-1,1-2*a]) - [2*a-1,1-2*a][y]
                      for y in (0,1)]) for a in (0,1)]
     if not (row["correct_count"]==row["query_count"] and _nll(row)<_nll(zero)
-            and abs(null[0]-null[1]) < 1e-12):
+            and abs(null[0]-null[1]) < 1e-12 and max_error <= 1e-4):
         raise AssertionError("positive or equal-information control failed")
-    return {"clean_accuracy":1.,"never_write_nll":_nll(zero),"strict_null_losses":null}
+    return {"clean_accuracy":1.,"never_write_nll":_nll(zero),"strict_null_losses":null,
+            "aa_difference":0.,"short_dense_all_anchors":len(exact),
+            "short_dense_max_effect_error":max_error}
 
 
 def _audit_rows(cfg,tape,ledger, *, repeats=3):
@@ -186,7 +202,8 @@ def _audit_rows(cfg,tape,ledger, *, repeats=3):
 
 
 def _dominates(rows):
-    for method in set(row["method"] for row in rows)-{"restricted_ridge"}:
+    results = []
+    for method in sorted({row["method"] for row in rows}-{"restricted_ridge"}):
         comparisons = []
         for fold in ("a","b"):
             by_name = {r["method"]:r for r in rows if r["fold"]==fold}
@@ -196,12 +213,53 @@ def _dominates(rows):
                                and a["state_bytes"] <= b["state_bytes"]
                                and (a["nll"] < b["nll"] or a["state_bytes"] < b["state_bytes"]))
         if all(comparisons):
-            return method
-    return None
+            results.append(method)
+    return results
+
+
+def _fit_continuous(cfg, train, validation, ledger, fold):
+    """Select a complete-episode learner on the validation bank."""
+    best_loss, best_state, best_fit = float("inf"), None, 0.
+    curves = {}
+    for rate in (1e-4,3e-4,1e-3,3e-3):
+        state = new_state(replace(cfg,learning_rate=rate),replicate=0)
+        history = {}
+        fit_seconds = 0.
+        interval_fit = 0.
+        for epoch in range(1,13):
+            start = perf_counter()
+            for offset in range(0,len(train),cfg.B):
+                ledger.check()
+                fit_batch(state,train[offset:offset+cfg.B],cfg,
+                          method="continuous_bptt",microbatch=min(8,cfg.B))
+            epoch_fit = perf_counter()-start
+            fit_seconds += epoch_fit
+            interval_fit += epoch_fit
+            if epoch % 2:
+                continue
+            validation_start = perf_counter()
+            value = float(np.mean([_nll(score_episode(state,t,method="continuous_bptt",
+                                          mode="fractional",uniforms=None)) for t in validation]))
+            history[epoch] = value
+            ledger.record("continuous_"+fold,{"epoch":epoch,"learning_rate":rate},
+                          value,interval_fit+perf_counter()-validation_start,
+                          fitting_seconds=interval_fit)
+            interval_fit = 0.
+            if value < best_loss:
+                best_loss,best_fit = value,fit_seconds
+                best_state = {k:v.detach().clone() for k,v in state.gate.state_dict().items()}
+                best_rate,best_epoch = rate,epoch
+        curves[str(rate)] = list(history.values())
+    winner = curves[str(best_rate)]
+    plateau = max(winner[-3:])-min(winner[-3:]) < 1e-4
+    state = new_state(replace(cfg,learning_rate=best_rate),replicate=0)
+    state.gate.load_state_dict(best_state)
+    return state,best_fit,{"learning_rate":best_rate,"epoch":best_epoch,
+                           "curves":curves,"plateau":plateau}
 
 
 def _summary(rows):
-    lines = ["| Fold | Method | NLL (nats/query) | Accuracy | Fit seconds | Median rollout (ms) | State bytes |",
+    lines = ["| Fold | Method | NLL (nats/query) | Accuracy | Fit seconds | Compiled rollout median (ms) | State bytes |",
              "|---|---|---:|---:|---:|---:|---:|"]
     for row in sorted(rows,key=lambda x:(x["fold"],x["nll"])):
         lines.append("| {fold} | {method} | {nll:.5f} | {accuracy:.1%} | {fit_seconds:.3f} | "
@@ -270,42 +328,26 @@ def run_headroom(cfg,out_dir,cap_seconds=7200, *, bank_size=32):
                 labels.extend(collect_records(reference,[tape],shared,engine="trace",
                                               method="trace_pg",reference=True))
             fit = perf_counter()-start
-            start = perf_counter()
-            ridges = [(penalty,_ridge(labels,penalty)) for penalty in (1e-4,1e-2,1.)]
-            ridge_fit = (perf_counter()-start)/len(ridges)
+            _save_audits(out/f"ridge-training-{fold}.npz",labels)
             best = None
-            for penalty,coef in ridges:
+            for penalty in (1e-4,1e-2,1.,10.,100.):
+                ledger.check()
                 start = perf_counter()
+                coef = _ridge(labels,penalty)
+                ridge_fit = perf_counter()-start
                 nll = float(np.mean([_nll(predict_rollout(t,shared,_ridge_actions(t,coef)))
                                      for t in validation]))
-                ledger.record("ridge_"+fold,{"penalty":penalty},nll,perf_counter()-start)
+                ledger.record("ridge_"+fold,{"penalty":penalty},nll,perf_counter()-start,
+                              fitting_seconds=ridge_fit)
                 if best is None or nll < best[0]:
-                    best = (nll,coef,penalty)
+                    best = (nll,coef,penalty,ridge_fit)
             coef = best[1]
             random_rate = float(np.mean([np.mean(_ridge_actions(t,coef)[list(t.writes)])
                                          for t in validation]))
             run["diagnostics"]["ridge_"+fold] = {"penalty":best[2],"acceptance_match":random_rate}
             run["diagnostics"]["effects_"+fold] = _effect_summary(labels,profile["max_effect_error"])
-            start = perf_counter()
-            continuous = new_state(shared,replicate=0)
-            curve = []
-            # Fit to the same fold. Validation picks the checkpoint without seeing the test fold.
-            best_state,best_nll,fit_time = None,float("inf"),0.
-            for epoch in range(4):
-                epoch_start = perf_counter()
-                for offset in range(0,len(train),cfg.B):
-                    ledger.check()
-                    fit_batch(continuous,train[offset:offset+cfg.B],shared,
-                              method="continuous_bptt",microbatch=min(8,cfg.B))
-                fit_time += perf_counter()-epoch_start
-                value = float(np.mean([_nll(score_episode(continuous,t,method="continuous_bptt",
-                                         mode="fractional",uniforms=None)) for t in validation]))
-                curve.append(value)
-                if value < best_nll:
-                    best_nll = value
-                    best_state = {k:v.detach().clone() for k,v in continuous.gate.state_dict().items()}
-            ledger.record("continuous_"+fold,{"epochs":4,"curve":curve},best_nll,perf_counter()-start)
-            continuous.gate.load_state_dict(best_state)
+            continuous,fit_time,fit_diagnostics = _fit_continuous(shared,train,validation,ledger,fold)
+            run["diagnostics"]["continuous_"+fold] = fit_diagnostics
             choices = [
                 ("fixed_p05",lambda t: predict_rollout(t,shared,reference_actions(reference,t,"evaluation")<.5),
                  "stochastic",0.,state_bytes),
@@ -315,7 +357,7 @@ def run_headroom(cfg,out_dir,cap_seconds=7200, *, bank_size=32):
                 ("all_write",lambda t:predict_rollout(t,all_write,np.ones(len(t.labels))),"fixed",0.,state_bytes),
                 ("heuristic",lambda t:predict_rollout(t,shared,_cue(t,cue)),"deterministic",0.,state_bytes),
                 ("restricted_ridge",lambda t:predict_rollout(t,shared,_ridge_actions(t,coef)),
-                 "deterministic",fit+ridge_fit,state_bytes),
+                 "deterministic",fit+best[3],state_bytes),
                 ("continuous_bptt",lambda t:score_episode(continuous,t,method="continuous_bptt",
                  mode="fractional",uniforms=None),"fractional",fit_time,state_bytes),
             ]
@@ -337,9 +379,15 @@ def run_headroom(cfg,out_dir,cap_seconds=7200, *, bank_size=32):
         dominant = _dominates(rows)
         deadline = run["audit_profile"]["seconds"]
         audit_question = max(deadline["trace"]) >= min(deadline["dense"]) and min(deadline["trace"]) <= max(deadline["dense"])
-        run["outcome"]=spending_decision(gains,dominated=bool(dominant),complete=True,audit_question=audit_question)
+        plateau = all(run["diagnostics"]["continuous_"+fold]["plateau"] for fold in ("a","b"))
+        eligible = plateau or not all(gain > 0 for gain in gains)
+        # A nonconverged comparator cannot justify going forward. A failed
+        # independent headroom prerequisite still supplies a stopping decision.
+        run["outcome"]=spending_decision(gains,dominated=bool(dominant),complete=eligible,
+                                         audit_question=audit_question)
         run["status"]="complete"
         run["gains"],run["dominant"]=gains,dominant
+        run["comparison_bounded"]=not plateau
         run["diagnostics"]["query_schedule"] = _schedule_summary(fold_a+fold_b)
     except BudgetExhausted as error:
         run.update(status="resource_limited",outcome="inconclusive",reason=str(error))
@@ -350,7 +398,10 @@ def run_headroom(cfg,out_dir,cap_seconds=7200, *, bank_size=32):
     run["elapsed_seconds"]=perf_counter()-ledger.start
     run["process_peak_rss_bytes"]=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
         1 if platform.system()=="Darwin" else 1024)
-    run["tuning_seconds"]=sum(r["seconds"] for r in ledger.rows)
+    run["tuning_trial_seconds"]=sum(r["seconds"] for r in ledger.rows)
+    run["trial_fit_seconds"]=sum(r["fitting_seconds"] for r in ledger.rows)
+    if (out/"episodes.jsonl").is_file():
+        run["episodes_sha256"] = hashlib.sha256((out/"episodes.jsonl").read_bytes()).hexdigest()
     run["summary"]=_narrative(run)
     write_json(out/"run.json",run)
     return run
@@ -394,12 +445,21 @@ def _schedule_summary(tapes):
 def _narrative(run):
     result=[f"Development decision **{run['outcome']}**.", "",
             f"Elapsed {run['elapsed_seconds']:.2f} s including search and evaluation.",
-            f"Logged grid search {run['tuning_seconds']:.2f} s.", ""]
+            f"Logged validation-search trials {run['tuning_trial_seconds']:.2f} s "
+            f"including {run['trial_fit_seconds']:.2f} s of candidate fitting.", ""]
     if "gains" in run:
         result.append("Paired held-out fold NLL reductions versus the half-write reference were "
                       +", ".join(f"{x:+.5f}" for x in run["gains"])+" nats/query.")
+        values = {(r["fold"],r["method"]):r["nll"] for r in run["rows"]}
+        differences = [values[fold,"heuristic"]-values[fold,"restricted_ridge"] for fold in ("a","b")]
+        result.append("The same reductions versus the cue rule were "
+                      +", ".join(f"{x:+.5f}" for x in differences)+" nats/query.")
     if run.get("dominant"):
-        result.append(f"The {run['dominant']} comparator dominated restricted ridge on both folds.")
+        names=", ".join(run["dominant"]) if isinstance(run["dominant"],list) else run["dominant"]
+        result.append(f"The following comparators had lower loss and matched or improved the recorded "
+                      f"fit time, cached-tape rollout time and array state on both folds — {names}.")
+    if run.get("comparison_bounded"):
+        result.append("Continuous BPTT remained bounded by the development training schedule.")
     if run.get("reason"):
         result.append(run["reason"])
     if run.get("audit_profile"):
@@ -409,5 +469,48 @@ def _narrative(run):
             result.append(f"- {engine} median {np.median(p['seconds'][engine])*1000:.2f} ms "
                           f"and {p['state_bytes'][engine]:,} bytes of alternative state.")
     result += ["",*_summary(run["rows"]), "",
-               "Fold differences are descriptive development evidence across two codebook families."]
+               "Fold differences are descriptive development evidence across two codebook families.",
+               "Rollout timings use compiled tapes and include evaluator bookkeeping. "
+               "They do not estimate live online latency."]
     return result
+
+
+def regenerate_headroom(input_dir, run):
+    observed = {}
+    path = input_dir/"episodes.jsonl"
+    if path.is_file():
+        if "episodes_sha256" in run and hashlib.sha256(path.read_bytes()).hexdigest() != run["episodes_sha256"]:
+            raise ValueError("episode ledger hash mismatch")
+        with path.open() as handle:
+            for text in handle:
+                row = json.loads(text)
+                key = (row["fold"],row["method"])
+                observed.setdefault(key,[]).append(row)
+    if run["status"] == "complete" and not observed:
+        raise ValueError("complete headroom run is missing its episode ledger")
+    rows = []
+    for row in run["rows"]:
+        key = (row["fold"],row["method"])
+        raw = observed.pop(key,[])
+        ids = sorted(r["episode_id"] for r in raw)
+        if ids != list(range(run["bank_size"])) or len({r["family"] for r in raw}) != 1:
+            raise ValueError(f"incomplete or inconsistent episode ledger for {key}")
+        if any(r["query_count"] != (run["config"]["T"]-32)//4 for r in raw):
+            raise ValueError(f"unexpected episode query count for {key}")
+        metadata = {k:row[k] for k in ("method","fold","mode","fit_seconds","state_bytes")}
+        rows.append(summarize_episodes(raw,**metadata))
+    if observed and run["status"] == "complete":
+        raise ValueError("unexpected method/fold in episode ledger")
+    run = dict(run,rows=rows)
+    if run["status"] == "complete":
+        values = {(r["fold"],r["method"]):r["nll"] for r in rows}
+        run["gains"] = [values[fold,"fixed_p05"]-values[fold,"restricted_ridge"]
+                        for fold in ("a","b")]
+        run["dominant"] = _dominates(rows)
+    tuning_path = input_dir/"tuning.jsonl"
+    if tuning_path.is_file():
+        tuning = [json.loads(line) for line in tuning_path.read_text().splitlines()]
+        run["tuning_trial_seconds"] = sum(row["seconds"] for row in tuning)
+        run["trial_fit_seconds"] = sum(row.get("fitting_seconds",0.) for row in tuning)
+    run["summary"] = _narrative(run)
+    return run

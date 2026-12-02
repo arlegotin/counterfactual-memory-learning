@@ -1,3 +1,4 @@
+from dataclasses import replace
 import numpy as np
 import pytest
 import torch
@@ -39,7 +40,13 @@ def test_private_feedback_cannot_change_later_gate_actions():
     ep=make_episode(cfg,split="development",replicate=0,bank="leak",episode_id=0)
     tape=compile_episode(ep,cfg)
     state=new_state(cfg,replicate=0)
-    tape.targets[:] = (tape.targets + 1) % cfg.C
-    actions=gate_actions(state,tape,"stochastic",np.full(cfg.T,.5),force={0:1})
-    flipped=gate_actions(state,tape,"stochastic",np.full(cfg.T,.5),force={0:0})
+    modified = replace(ep, labels={i:(y+1)%cfg.C for i,y in ep.labels.items()},
+                       private={i:{"extra": 1-a.get("truth",0)} for i,a in ep.private.items()})
+    other = compile_episode(modified,cfg)
+    torch.testing.assert_close(tape.features,other.features,atol=0,rtol=0)
+    uniforms = np.random.default_rng(42).random(cfg.T)
+    torch.testing.assert_close(gate_actions(state,tape,"fractional",uniforms),
+                               gate_actions(state,other,"fractional",uniforms),atol=0,rtol=0)
+    actions=gate_actions(state,tape,"stochastic",uniforms,force={0:1})
+    flipped=gate_actions(state,other,"stochastic",uniforms,force={0:0})
     torch.testing.assert_close(actions[1:],flipped[1:])

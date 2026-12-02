@@ -129,18 +129,28 @@ def fit_batch(state, episodes, cfg, *, method, microbatch, target_kind="episode_
                                   target_kind=target_kind,H=H)
         if records:
             parameter = next(state.gate.parameters())
-            h = torch.stack([r.h for r in records]).to(parameter)
-            effects = parameter.new_tensor(effect_transform(records) if effect_transform
-                                           else [r.effect for r in records])
-            pi = parameter.new_tensor([r.pi for r in records])
-            output = state.gate(h)
-            if method in {"trace_reg","trace_reg_huber"}:
-                loss = regression_loss(output,(effects-state.mean)/state.scale,pi,
-                                       huber=method=="trace_reg_huber")
-            else:
-                loss = gate_loss(output.sigmoid(),effects,pi,len(episodes))
-            loss.backward()
-            total = loss.detach().item()
+            effects = effect_transform(records) if effect_transform else [r.effect for r in records]
+            weight_sum = math.fsum(1/r.pi for r in records)
+            ids = [t.episode.episode_id for t in episodes]
+            if len(set(ids)) != len(ids):
+                raise ValueError("episode IDs must be unique within an effective batch")
+            for offset in range(0,len(ids),microbatch):
+                members = set(ids[offset:offset+microbatch])
+                indices = [i for i,r in enumerate(records) if r.episode_id in members]
+                if not indices:
+                    continue
+                h = torch.stack([records[i].h for i in indices]).to(parameter)
+                target = parameter.new_tensor([effects[i] for i in indices])
+                pi = parameter.new_tensor([records[i].pi for i in indices])
+                output = state.gate(h)
+                if method in {"trace_reg","trace_reg_huber"}:
+                    loss = regression_loss(output,(target-state.mean)/state.scale,pi,
+                                           huber=method=="trace_reg_huber",
+                                           weight_sum=weight_sum)
+                else:
+                    loss = gate_loss(output.sigmoid(),target,pi,len(episodes))
+                loss.backward()
+                total += loss.detach().item()
     if not math.isfinite(total) or any(p.grad is not None and not p.grad.isfinite().all()
                                        for p in state.gate.parameters()):
         raise FloatingPointError("nonfinite training update")

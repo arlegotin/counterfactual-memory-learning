@@ -1,5 +1,6 @@
 from dataclasses import asdict
 import csv
+import fcntl
 import hashlib
 import json
 import os
@@ -55,10 +56,11 @@ def append_rows(path, rows):
         os.fsync(handle.fileno())
 
 
-def save_batch(run_dir, state, metric_index, budget, *, next_batch):
+def save_batch(run_dir, state, metric_index, budget, *, next_batch, audits):
     payload = {"gate":state.gate.state_dict(), "optimizer":state.optimizer.state_dict(),
                "next_batch":next_batch, "snapshot":state.snapshot, "metric_index":metric_index,
                "budget":budget, "torch_rng":torch.get_rng_state(),
+               "audits":audits,
                "regression":[state.mean,state.scale,state.regression_temperature]}
     atomic_write(run_dir/"checkpoint.pt",lambda file: torch.save(payload,file))
 
@@ -92,6 +94,19 @@ def _save_audits(path, records):
 
 def run_smoke(cfg, out, *, method="trace_pg", resume=False, interrupt=None):
     out = Path(out)
+    if not resume:
+        out.mkdir(parents=True,exist_ok=False)
+    elif not (out/"run.json").is_file():
+        raise FileNotFoundError(f"no existing run at {out}")
+    with (out/".writer.lock").open("a") as writer:
+        try:
+            fcntl.flock(writer,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f"another writer is using {out}") from error
+        return _run_smoke(cfg,out,method=method,resume=resume,interrupt=interrupt)
+
+
+def _run_smoke(cfg, out, *, method, resume, interrupt):
     torch.set_num_threads(1)
     run_file = out/"run.json"
     metric_file = out/"episodes.jsonl"
@@ -101,6 +116,7 @@ def run_smoke(cfg, out, *, method="trace_pg", resume=False, interrupt=None):
                   "numpy":np.__version__, "seed_scheme":"sha256-v1"}
     state = new_state(cfg,replicate=0)
     begin, metric_index, elapsed = 0, 0, 0.
+    audits = []
     if resume:
         run = json.loads(run_file.read_text())
         if run["provenance"] != provenance:
@@ -113,14 +129,17 @@ def run_smoke(cfg, out, *, method="trace_pg", resume=False, interrupt=None):
             state.mean,state.scale,state.regression_temperature = ck["regression"]
             torch.set_rng_state(ck["torch_rng"])
             begin, metric_index, elapsed = ck["next_batch"],ck["metric_index"],ck["budget"]
+            audits = ck.get("audits", [])
     else:
-        out.mkdir(parents=True,exist_ok=False)
         run = {"type":"smoke", "schema_version":1,"run_id":out.name,
                "provenance":provenance, "config":asdict(cfg), "failed_attempts":[],
                "started_unix":time.time()}
     _trim_metrics(metric_file, metric_index)
     run["status"] = "running"
     write_json(run_file,run)
+    committed = begin
+    batch = begin
+    start = time.perf_counter()
     try:
         if begin == 0 and method.startswith("trace_reg"):
             start = time.perf_counter()
@@ -142,22 +161,31 @@ def run_smoke(cfg, out, *, method="trace_pg", resume=False, interrupt=None):
                     score = score_episode(state,tape,method=method,mode=mode,uniforms=uniforms)
                     rows.append(dict(score,batch=batch,snapshot=state.snapshot,policy_mode=mode,
                                      episode_id=tape.episode.episode_id,policy_draw_id=0))
-            _save_audits(out/f"audit-{batch:04d}.npz",result["records"])
+            if result["records"]:
+                audit_file = f"audit-{batch:04d}.npz"
+                _save_audits(out/audit_file,result["records"])
+                audits.append(audit_file)
             append_rows(metric_file,rows)
             if interrupt == (batch,"before_checkpoint"):
                 raise InterruptedError("forced before checkpoint publication")
             metric_index += len(rows)
             elapsed += fit_elapsed
-            save_batch(out,state,metric_index,elapsed,next_batch=batch+1)
+            save_batch(out,state,metric_index,elapsed,next_batch=batch+1,audits=audits)
+            committed = batch+1
             if interrupt == (batch,"after_checkpoint"):
                 raise InterruptedError("forced after checkpoint publication")
     except (Exception, KeyboardInterrupt) as error:
         run["status"] = "interrupted" if isinstance(error,(InterruptedError,KeyboardInterrupt)) else "failed"
-        run["failed_attempts"].append({"after_completed_snapshot":state.snapshot,
-                                       "reason":str(error),"wall_seconds":time.perf_counter()-start})
+        run["failed_attempts"].append({"after_completed_snapshot":committed,
+                                       "reason":str(error),"wall_seconds":time.perf_counter()-start,
+                                       "replay_seconds":time.perf_counter()-start
+                                       if committed <= batch else 0.})
         write_json(run_file,run)
         raise
-    run.update(status="complete",updates=state.snapshot,fitting_seconds=elapsed,completed_unix=time.time())
+    run.update(status="complete",updates=state.snapshot,fitting_seconds=elapsed,audits=audits,
+               charged_fit_and_replay_seconds=elapsed+sum(a.get("replay_seconds",0.)
+                                                         for a in run["failed_attempts"]),
+               completed_unix=time.time())
     write_json(run_file,run)
     return run
 
@@ -181,9 +209,12 @@ def render_report(input_dir, out_dir):
         for attempt in data["failed_attempts"]:
             lines.append(f"- Recorded attempt {attempt['reason']}.")
     else:
+        from .study import regenerate_headroom
+
+        data = regenerate_headroom(input_dir,data)
         lines = [data["title"], "", f"Status **{data['status']}**", ""]
         lines.extend(data["summary"])
-        rows = data.get("rows",[])
+        rows = data["rows"]
     if rows:
         names = list(dict.fromkeys(key for row in rows for key in row if key != "slices"))
         with (out_dir/"metrics.csv").open("w",newline="") as file:

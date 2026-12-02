@@ -17,11 +17,11 @@ def gate_loss(p, effects, inclusion, B):
     return -(effects.detach() / inclusion * p).sum() / B
 
 
-def regression_loss(prediction, effects, inclusion, *, huber=False):
+def regression_loss(prediction, effects, inclusion, *, huber=False, weight_sum=None):
     target = effects.detach()
     if huber:
         errors = nn.functional.huber_loss(prediction, target, reduction="none")
     else:
         errors = (prediction - target).square()
     weights = inclusion.reciprocal()
-    return (errors * weights).sum() / weights.sum()
+    return (errors * weights).sum() / (weights.sum() if weight_sum is None else weight_sum)
