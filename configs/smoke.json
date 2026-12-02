@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "T": 64,
+  "dk": 8,
+  "dv": 8,
+  "C": 4,
+  "Nkeys": 16,
+  "A": 8,
+  "clusters": 4,
+  "K": 2,
+  "B": 2,
+  "updates": 2
+}
