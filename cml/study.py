@@ -15,8 +15,8 @@ from .audit import audit_episode, compile_episode, numpy_oracle
 from .baselines import Dictionary, dictionary_episode
 from .records import _save_audits, append_rows, source_digest, write_json
 from .stream import demonstration, make_episode
-from .train import (collect_records, fit_batch, new_state, predict_rollout, reference_actions,
-                    score_episode)
+from .train import (collect_records, fit_batch, new_state, predict_rollout, query_reads,
+                    reference_actions, score_episode)
 
 
 class BudgetExhausted(Exception):
@@ -83,19 +83,6 @@ class Ledger:
         self.rows.append(row)
 
 
-def _cached_reads(tape,cfg,actions):
-    matrix = np.zeros((cfg.dv,cfg.dk),dtype=np.float32)
-    rows,labels = [],[]
-    for key,value,a,y in zip(tape.keys.numpy(),tape.values.numpy(),actions,tape.labels):
-        if y >= 0:
-            rows.append((matrix@key)[:cfg.C])
-            labels.append(y)
-        matrix *= cfg.lam
-        if y < 0 and a:
-            matrix += cfg.beta*np.outer(value-matrix@key,key)
-    return np.stack(rows),np.array(labels)
-
-
 def _calibrate(cfg,validation,ledger, *, probability, name):
     state = new_state(cfg,replicate=0)
     controls = [reference_actions(state,t,"calibration_actions") < probability for t in validation]
@@ -105,7 +92,7 @@ def _calibrate(cfg,validation,ledger, *, probability, name):
         ledger.check()
         start = perf_counter()
         candidate = replace(cfg,beta=beta,lam=lam)
-        cached = [_cached_reads(t,candidate,a) for t,a in zip(validation,controls)]
+        cached = [query_reads(t,candidate,a) for t,a in zip(validation,controls)]
         for temperature in (1.,4.,16.):
             losses = []
             for logits,labels in cached:

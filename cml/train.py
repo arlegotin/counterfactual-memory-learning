@@ -108,6 +108,51 @@ def continuous_losses(gate, tapes, cfg):
     return losses.sum(0) / labels.ge(0).sum(0).clamp(min=1)
 
 
+def query_reads(tape, cfg, actions):
+    """CPU rollout for scoring. Read before applying each event's update."""
+    matrix = np.zeros((cfg.dv, cfg.dk), dtype=np.float32)
+    rows, labels = [], []
+    for key, value, strength, y in zip(tape.keys.cpu().numpy(), tape.values.cpu().numpy(),
+                                       actions, tape.labels, strict=True):
+        if y >= 0:
+            rows.append((matrix @ key)[:cfg.C])
+            labels.append(y)
+        matrix *= cfg.lam
+        if y < 0 and strength:
+            matrix += (strength * cfg.beta) * np.outer(value - matrix @ key, key)
+    return np.asarray(rows, dtype=matrix.dtype).reshape(-1, cfg.C), np.asarray(labels, dtype=int)
+
+
+def disarm_loss(logits, uniforms, score):
+    """Surrogate whose gradient estimates the expected binary episode loss."""
+    detached = logits.detach()
+    probabilities = detached.sigmoid().cpu().numpy().astype(np.float64)
+    minus = uniforms < probabilities
+    plus = uniforms > 1 - probabilities
+    difference = score(plus) - score(minus)
+    signed_disagreement = (plus != minus) * (1 - 2 * minus.astype(int))
+    coefficient = .5 * difference * detached.abs().sigmoid()
+    return (coefficient * logits.new_tensor(signed_disagreement) * logits).sum()
+
+
+def _disarm_episode(state, tape, cfg):
+    indices = list(tape.writes)
+    logits = state.gate(tape.features[indices])
+    uniforms = reference_actions(state, tape, "training_actions")[indices]
+
+    def score(bits):
+        actions = np.zeros(len(tape.labels), dtype=bool)
+        actions[indices] = bits
+        reads, labels = query_reads(tape, cfg, actions)
+        if not len(labels):
+            return 0.
+        scores = cfg.temperature * reads
+        return float((np.logaddexp.reduce(scores, axis=1)
+                      - scores[np.arange(len(labels)), labels]).mean())
+
+    return disarm_loss(logits, uniforms, score)
+
+
 def fit_batch(state, episodes, cfg, *, method, microbatch, target_kind="episode_Q", H=None,
               effect_transform=None):
     if not episodes or microbatch <= 0:
@@ -120,6 +165,11 @@ def fit_batch(state, episodes, cfg, *, method, microbatch, target_kind="episode_
         for start_at in range(0,len(episodes),microbatch):
             batch = episodes[start_at:start_at+microbatch]
             loss = continuous_losses(state.gate, batch, cfg).sum() / len(episodes)
+            loss.backward()
+            total += loss.detach().item()
+    elif method == "disarm":
+        for tape in episodes:
+            loss = _disarm_episode(state, tape, cfg) / len(episodes)
             loss.backward()
             total += loss.detach().item()
     else:
