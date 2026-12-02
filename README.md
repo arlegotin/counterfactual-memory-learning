@@ -1,24 +1,15 @@
 # Counterfactual Memory Learning
 
-A local proof of concept for learning when to write an observation into a small matrix memory. A compact audit tracks how flipping one write changes future query loss, holding later decisions fixed. The same test can replay a dense alternative memory as an independent comparison.
+**What if a model had skipped a memory write?** This proof of concept uses a compact audit to measure how flipping that one decision changes later predictions, with all later decisions held fixed.
 
-The restrictive controller uses public, action-independent observations. The first experiment tests whether audited effects are learnable under that restriction and whether a simpler method already performs well on the exact-ID workload. Read the [design](docs/superpowers/specs/2026-12-02-trace-cf-poc-design.md) and [implementation plan](docs/superpowers/plans/2026-12-02-trace-cf-poc.md).
+| What we tested | What we found |
+|---|---|
+| Can we get the same answer with less memory? | Yes. The compact audit matched dense replay within **4.57 × 10⁻⁸ nats/query** using **3 KiB vs. 128 KiB** of alternative state. |
+| Does the compact audit run faster? | On one CPU test with eight audited writes, the median was **12.20 ms vs. 14.14 ms**. |
+| Did the tested policy learn what to remember? | It beat random writes in one held-out group and lost in the other. A simple dictionary scored best in both groups on the synthetic task with stable IDs. |
+
+About half the measured effect, by absolute change in prediction loss, arrived more than 64 events after the write. The full-size learning study tested a utility model fitted to audit labels. It reached the planned stopping point, and the separate Trace-PG learner ran in a two-update smoke test. [Full results](docs/results/2026-12-02-development.md)
 
 ## Reproduce the local experiment
 
-Use native arm64 Python 3.11 for the verified lock. The package also supports compatible NumPy and PyTorch releases declared in its metadata. The experiment commands run on CPU with one PyTorch thread. The backend probe tests MPS where the operating system exposes it.
-
-```bash
-python3.11 -m venv .venv
-.venv/bin/python -m pip install -r requirements.lock.txt
-.venv/bin/python -m pytest -q
-PYTORCH_ENABLE_MPS_FALLBACK=0 .venv/bin/python -m cml probe --out artifacts/environment
-.venv/bin/python -m cml pilot --config configs/smoke.json --methods trace_pg --out artifacts/smoke
-.venv/bin/python -m cml headroom --config configs/anchor.json --out artifacts/headroom --cap-seconds 7200
-.venv/bin/python -m cml report --input artifacts/smoke --out artifacts/reports/smoke
-.venv/bin/python -m cml report --input artifacts/headroom --out artifacts/reports/headroom
-```
-
-Use a fresh output directory for each run. After an interrupted training run, repeat its pilot command with `--resume`. Recovery reads the last completed batch and discards any uncommitted metric rows. The seed namespaces derive from the recorded configuration and episode identities.
-
-The headroom report contains held-out loss, accuracy, bounded array state and compiled-tape evaluation times across two independent codebook families. It rebuilds scientific tables from the episode ledger. The run directory also holds the fitting and selection ledger, sampled credit records, profile blocks and source fingerprint. See the [recorded development result](docs/results/2026-12-02-development.md).
+The full development run took about 48 seconds on the tested Mac. [Setup and commands](docs/reproduce.md) · [Experiment design](docs/superpowers/specs/2026-12-02-trace-cf-poc-design.md)

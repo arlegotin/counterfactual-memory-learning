@@ -41,4 +41,4 @@ The measured implementation is anchored at commit `feb20bd`. The verified enviro
 - The spec's initial validation grid was extended for the ridge penalty and continuous-gate learning rate. The expanded run retained the failed two-fold gate. A full-size CPU execution and MPS parity check provided a common timing backend and a separate numerical backend comparison.
 - Tasks 1–6 ran through the development stop. The decision leaves the larger learner comparison, expanded system methods and protected analysis conditional on new evidence. This preserves the ability to investigate mechanism or transfer under a separately justified workload.
 
-[Reproduction commands](../../README.md#reproduce-the-local-experiment) · [Implementation plan](../superpowers/plans/2026-12-02-trace-cf-poc.md)
+[Reproduction commands](../reproduce.md) · [Implementation plan](../superpowers/plans/2026-12-02-trace-cf-poc.md)
