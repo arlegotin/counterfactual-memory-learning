@@ -1,5 +1,6 @@
 from itertools import product
 import json
+from dataclasses import asdict
 
 import numpy as np
 import torch
@@ -87,3 +88,31 @@ def test_paired_study_and_rebuilt_report(tmp_path):
         summarize(run, rows[1:])
     with pytest.raises(ValueError, match="episode ledger"):
         summarize(run, rows + rows[:1])
+
+
+def test_funding_rule_uses_paired_runs_and_both_budgets():
+    from cml.direct import CONDITIONS, CONTROLS, METHODS, PROTOCOL, summarize
+
+    run = dict(config=asdict(PROTOCOL), replicates=6, eval_episodes=16, eval_draws=4)
+    rows = []
+    for c, rep, ep in product(CONDITIONS, range(6), range(16)):
+        for budget, names in (("updates", METHODS + CONTROLS), ("fit_time", METHODS)):
+            for name in names:
+                # Large shared episode and run differences must cancel within a pair.
+                loss = 1. + rep + ep + (.03 if name != "trace_pg" else 0.)
+                rows.append(dict(condition=c, replicate=rep, episode=ep, budget=budget,
+                                 method=name, accuracy=0., write_strength=.5, nll=loss))
+    assert summarize(run, rows)["fund_larger_study"]
+    subset = [r for r in rows if r["condition"] == "long_delay" and r["method"] == "disarm"]
+    for row in subset:
+        if row["budget"] == "fit_time":
+            row["nll"] -= .04
+    assert not summarize(run, rows)["fund_larger_study"]
+    for row in subset:
+        if row["budget"] == "fit_time":
+            row["nll"] += .04
+        elif row["replicate"] >= 4:
+            row["nll"] -= .031
+        else:
+            row["nll"] += .05
+    assert not summarize(run, rows)["fund_larger_study"]

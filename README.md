@@ -1,15 +1,13 @@
 # Counterfactual Memory Learning
 
-**What if a model had skipped a memory write?** This proof of concept uses a compact audit to measure how flipping that one decision changes later predictions, with all later decisions held fixed.
+**What if a model had skipped one memory write?** This experiment measures how that decision changes later predictions, then tests whether the model can use that feedback to choose better writes.
 
-| What we tested | What we found |
+| Question | Result |
 |---|---|
-| Can we get the same answer with less memory? | Yes. The compact audit matched dense replay within **4.57 × 10⁻⁸ nats/query** using **3 KiB vs. 128 KiB** of alternative state. |
-| Does the compact audit run faster? | On one CPU test with eight audited writes, the median was **12.20 ms vs. 14.14 ms**. |
-| Did the tested policy learn what to remember? | It beat random writes in one held-out group and lost in the other. A simple dictionary scored best in both groups on the synthetic task with stable IDs. |
+| Can we measure what one write changed? | Yes. A compact audit matched full replay within **4.57 × 10⁻⁸** nats per query using **3 KiB vs. 128 KiB** of alternative state. About half the measured effect arrived more than 64 events later. |
+| Did the model learn when to write? | Yes, modestly. With identical write counts, its choices beat shuffled choices in **6 of 6** runs on ordinary streams and **5 of 6** on long-delay streams. Most of its improvement came from writing more often. |
+| What worked best? | A simple dictionary answered **91%** correctly on ordinary streams with stable item IDs. A trained continuous gate reached **81%** and the learned binary gate **73%**. The binary gate beat two other binary learners at equal updates, but lost that lead at equal fitting time. |
 
-About half the measured effect, by absolute change in prediction loss, arrived more than 64 events after the write. The full-size learning study tested a utility model fitted to audit labels. It reached the planned stopping point, and the separate Trace-PG learner ran in a two-update smoke test. [Full results](docs/results/2026-12-02-development.md)
+The proof of concept is complete. It delivers a verified way to audit individual writes. The learning results favor the simpler dictionary on this synthetic task.
 
-## Reproduce the local experiment
-
-The full development run took about 48 seconds on the tested Mac. [Setup and commands](docs/reproduce.md) · [Experiment design](docs/superpowers/specs/2026-12-02-trace-cf-poc-design.md)
+[Learning results and data](docs/results/2026-12-02-direct-learning.md) · [Audit measurements](docs/results/2026-12-02-development.md) · [Run it locally](docs/reproduce.md)
