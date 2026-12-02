@@ -1,0 +1,7 @@
+# Direct memory learning follow-up
+
+The [research and fixed protocol](../specs/2026-12-02-direct-learning.md) defines the scientific choices. Work on main in three commits after recording the protocol.
+
+1. **Verify the two-rollout comparator.** Add a DisARM loss to `cml/train.py` using the existing gate, deterministic action streams and rollout. In `tests/test_direct.py` compare its expected autograd gradient against exact differentiation of an interacting binary table, including mixed-sign logits. Check a full optimizer update with microbatch splitting. Run the existing suite.
+2. **Build the paired study.** Add `python -m cml direct --out DIR` in `cml/__main__.py` and `cml/direct.py`. Fit fresh episodes in the same order, keep gate snapshots and cumulative fit seconds, and pair the two test conditions. Store per-episode summaries across draws, per-update times, source digest, config, modes and selected indices. Use a fresh directory and write the completion marker last. Test equal-time boundary selection, exact preservation of write counts, paired identities, aggregation and a miniature end-to-end run. Commit before the full run.
+3. **Run, verify and publish.** Execute the fixed protocol once. Rebuild summary numbers from the observations and inspect all six paired outcomes and fit budgets. Publish the evidence in a compact machine-readable archive alongside the results, commands and short README. Run the full suite, get an independent final review and verify the published revision.
